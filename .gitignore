@@ -1,0 +1,3 @@
+*.pdf
+!/tests/fixtures/*.pdf
+/tests/out/

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stands in for mermaid-cli: logs its arguments and writes a fixture PDF.
+set -euo pipefail
+fixtures="$(cd "$(dirname "$0")/../fixtures" && pwd)"
+echo "mmdc $*" >> "${PRINTMAID_STUB_LOG:?}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --input) cp "$2" "${PRINTMAID_STUB_LOG}.last.mmd"; shift 2 ;;
+    --output) cp "$fixtures/diagram.pdf" "$2"; shift 2 ;;
+    --puppeteerConfigFile) cp "$2" "${PRINTMAID_STUB_LOG}.puppeteer.json"; shift 2 ;;
+    *) shift ;;
+  esac
+done

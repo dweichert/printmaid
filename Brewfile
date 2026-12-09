@@ -1,0 +1,5 @@
+brew "pandoc"
+brew "typst"
+brew "mermaid-cli"
+brew "plantuml"
+brew "librsvg"

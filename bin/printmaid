@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# printmaid - turn Markdown with Mermaid and PlantUML diagrams into a PDF.
+# https://github.com/dweichert/printmaid  (MIT License)
+#
+# Written for the bash 3.2 that ships with macOS.
+
+set -euo pipefail
+
+readonly VERSION="0.1.0"
+readonly PROG="printmaid"
+
+resolve_root() {
+  local source="${BASH_SOURCE[0]}" dir
+  while [ -L "$source" ]; do
+    dir="$(cd -P "$(dirname "$source")" && pwd)"
+    source="$(readlink "$source")"
+    case "$source" in /*) ;; *) source="$dir/$source" ;; esac
+  done
+  cd -P "$(dirname "$source")/.." && pwd
+}
+
+readonly ROOT="$(resolve_root)"
+readonly FILTER="${PRINTMAID_FILTER:-$ROOT/share/printmaid/diagrams.lua}"
+readonly ENGINES="typst xelatex lualatex pdflatex"
+
+usage() {
+  cat <<EOF
+Usage: $PROG [options] INPUT.md [-- PANDOC_OPTIONS...]
+
+Converts a Markdown file to PDF with pandoc. Code blocks marked as
+\`\`\`mermaid or \`\`\`plantuml (also \`\`\`puml) are rendered as diagrams.
+
+Options:
+  -o, --output FILE        PDF to write (default: INPUT with .pdf extension)
+  -e, --engine ENGINE      PDF engine: $(echo "$ENGINES" | sed 's/ /, /g')
+                           (default: the first one installed, in that order)
+  -t, --theme THEME        Mermaid theme: default, neutral, dark, forest
+  -c, --mermaid-config F   Mermaid JSON config file passed to mmdc
+      --toc                Add a table of contents
+      --open               Open the PDF when done
+      --check              Show which dependencies are installed
+  -h, --help               Show this help
+  -V, --version            Show the version
+
+Everything after -- is passed to pandoc unchanged, e.g.
+  $PROG notes.md -- -V papersize=a4 -V lang=de
+EOF
+}
+
+die() {
+  echo "$PROG: $*" >&2
+  exit 1
+}
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+need() {
+  have "$1" || die "'$1' not found. Install it with: $2"
+}
+
+engine_hint() {
+  case "$1" in
+    typst) echo "brew install typst" ;;
+    *) echo "brew install --cask basictex  (or mactex)" ;;
+  esac
+}
+
+check_line() {
+  local cmd="$1" purpose="$2" hint="$3"
+  if have "$cmd"; then
+    printf '  [x] %-13s %s\n' "$cmd" "$purpose"
+  else
+    printf '  [ ] %-13s %s  ->  %s\n' "$cmd" "$purpose" "$hint"
+  fi
+}
+
+check_dependencies() {
+  echo "Required:"
+  check_line pandoc "Markdown to PDF" "brew install pandoc"
+  echo "PDF engine (one of):"
+  local engine
+  for engine in $ENGINES; do
+    check_line "$engine" "PDF engine" "$(engine_hint "$engine")"
+  done
+  echo "Diagrams:"
+  check_line mmdc "Mermaid" "brew install mermaid-cli"
+  local browser
+  browser="$(find_browser)"
+  if [ -n "$browser" ]; then
+    printf '  [x] %-13s %s\n' browser "for Mermaid: $browser"
+  elif puppeteer_has_browser; then
+    printf '  [x] %-13s %s\n' browser "for Mermaid: puppeteer's chrome-headless-shell"
+  else
+    printf '  [ ] %-13s %s  ->  %s\n' browser "for Mermaid" "brew install --cask google-chrome"
+  fi
+  check_line plantuml "PlantUML" "brew install plantuml"
+  check_line rsvg-convert "sharp PlantUML diagrams" "brew install librsvg"
+}
+
+pick_engine() {
+  local engine
+  for engine in $ENGINES; do
+    if have "$engine"; then
+      echo "$engine"
+      return
+    fi
+  done
+  die "no PDF engine found. Install one, e.g.: brew install typst"
+}
+
+# mermaid-cli drives a headless Chrome through puppeteer. Homebrew's
+# mermaid-cli does not ship one, so use a browser that is already installed,
+# unless puppeteer's own chrome-headless-shell has been downloaded.
+readonly BROWSERS="Google Chrome|Chromium|Google Chrome for Testing|Microsoft Edge|Brave Browser"
+
+puppeteer_has_browser() {
+  [ -d "${PUPPETEER_CACHE_DIR:-$HOME/.cache/puppeteer}/chrome-headless-shell" ]
+}
+
+find_browser() {
+  if [ -n "${PRINTMAID_CHROME:-}" ]; then
+    echo "$PRINTMAID_CHROME"
+    return
+  fi
+  local app base exe old_ifs="$IFS"
+  IFS='|'
+  for app in $BROWSERS; do
+    for base in /Applications "$HOME/Applications"; do
+      exe="$base/$app.app/Contents/MacOS/$app"
+      if [ -x "$exe" ]; then
+        IFS="$old_ifs"
+        echo "$exe"
+        return
+      fi
+    done
+  done
+  IFS="$old_ifs"
+}
+
+write_puppeteer_config() {
+  local browser="$1" file="$2" escaped
+  escaped="$(printf '%s' "$browser" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  printf '{"executablePath": "%s", "headless": true}\n' "$escaped" > "$file"
+}
+
+uses_diagram() {
+  grep -Eiq '^[[:space:]]*(```|~~~)[[:space:]]*\{?[^}]*\.?('"$1"')([[:space:]}]|$)' "$2"
+}
+
+input=""
+output=""
+engine=""
+theme="${PRINTMAID_MERMAID_THEME:-default}"
+mermaid_config=""
+open_pdf=0
+pandoc_args=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output) [ $# -ge 2 ] || die "$1 needs a file name"; output="$2"; shift 2 ;;
+    -e|--engine) [ $# -ge 2 ] || die "$1 needs an engine"; engine="$2"; shift 2 ;;
+    -t|--theme) [ $# -ge 2 ] || die "$1 needs a theme"; theme="$2"; shift 2 ;;
+    -c|--mermaid-config) [ $# -ge 2 ] || die "$1 needs a file name"; mermaid_config="$2"; shift 2 ;;
+    --toc) pandoc_args+=(--toc); shift ;;
+    --open) open_pdf=1; shift ;;
+    --check) check_dependencies; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+    --) shift; pandoc_args+=("$@"); break ;;
+    -?*) die "unknown option '$1' (see --help)" ;;
+    *)
+      [ -z "$input" ] || die "only one input file is supported"
+      input="$1"; shift ;;
+  esac
+done
+
+[ -n "$input" ] || { usage >&2; exit 1; }
+[ -f "$input" ] || die "file not found: $input"
+[ -f "$FILTER" ] || die "Lua filter missing: $FILTER"
+need pandoc "brew install pandoc"
+
+if [ -z "$engine" ]; then
+  engine="$(pick_engine)"
+fi
+case " $ENGINES " in
+  *" $engine "*) ;;
+  *) die "unsupported engine '$engine' (use one of: $ENGINES)" ;;
+esac
+need "$engine" "$(engine_hint "$engine")"
+
+puppeteer_config=""
+if uses_diagram mermaid "$input"; then
+  need mmdc "brew install mermaid-cli"
+  browser="$(find_browser)"
+  if [ -n "$browser" ]; then
+    [ -x "$browser" ] || die "browser not executable: $browser (check PRINTMAID_CHROME)"
+    workdir="$(mktemp -d "${TMPDIR:-/tmp}/printmaid.XXXXXX")"
+    trap 'rm -rf "$workdir"' EXIT
+    puppeteer_config="$workdir/puppeteer.json"
+    write_puppeteer_config "$browser" "$puppeteer_config"
+  elif ! puppeteer_has_browser; then
+    die "Mermaid needs Chrome, Chromium, Edge or Brave. Install one with:
+  brew install --cask google-chrome
+or point PRINTMAID_CHROME at a Chromium-based browser executable."
+  fi
+fi
+if uses_diagram 'plantuml|puml' "$input"; then
+  need plantuml "brew install plantuml"
+fi
+
+if [ -n "$mermaid_config" ]; then
+  [ -f "$mermaid_config" ] || die "file not found: $mermaid_config"
+  mermaid_config="$(cd "$(dirname "$mermaid_config")" && pwd)/$(basename "$mermaid_config")"
+fi
+
+[ -n "$output" ] || output="${input%.*}.pdf"
+
+if [ "$engine" = typst ]; then
+  target=typst
+else
+  target=latex
+  pandoc_args=(-V geometry:margin=2.5cm -V colorlinks=true ${pandoc_args[@]+"${pandoc_args[@]}"})
+fi
+
+PRINTMAID_TARGET="$target" \
+PRINTMAID_MERMAID_THEME="$theme" \
+PRINTMAID_MERMAID_CONFIG="$mermaid_config" \
+PRINTMAID_PUPPETEER_CONFIG="$puppeteer_config" \
+  pandoc "$input" \
+    --from markdown \
+    --standalone \
+    --lua-filter "$FILTER" \
+    --resource-path "$(dirname "$input"):." \
+    --pdf-engine "$engine" \
+    --output "$output" \
+    ${pandoc_args[@]+"${pandoc_args[@]}"}
+
+echo "$PROG: wrote $output"
+
+if [ "$open_pdf" -eq 1 ]; then
+  open "$output"
+fi

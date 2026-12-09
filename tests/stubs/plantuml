@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stands in for PlantUML in -pipe mode: logs its arguments and stdin,
+# then prints a fixture image in the requested format.
+set -euo pipefail
+fixtures="$(cd "$(dirname "$0")/../fixtures" && pwd)"
+echo "plantuml $*" >> "${PRINTMAID_STUB_LOG:?}"
+cat >> "${PRINTMAID_STUB_LOG}.plantuml-input"
+case " $* " in
+  *" -tsvg "*) cat "$fixtures/diagram.svg" ;;
+  *) cat "$fixtures/diagram.png" ;;
+esac
